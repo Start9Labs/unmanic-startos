@@ -1,8 +1,14 @@
 import { storeJson } from '../fileModels/store.json'
 import { i18n } from '../i18n'
 import { sdk } from '../sdk'
+import { hasConfiguredMediaStorage } from '../utils'
 
 const { InputSpec, Value } = sdk
+
+export const mediaStorageRequired = () =>
+  i18n(
+    'Choose where your media libraries are stored, or give Unmanic access to a shared volume',
+  )
 
 const inputSpec = InputSpec.of({
   mediaSources: Value.multiselect({
@@ -15,7 +21,6 @@ const inputSpec = InputSpec.of({
       nextexplorer: i18n('NextExplorer'),
     },
     default: [],
-    minLength: 1,
   }),
 })
 
@@ -25,7 +30,7 @@ export const mediaStorage = sdk.Action.withInput(
   async () => ({
     name: i18n('Media Storage'),
     description: i18n(
-      'Choose which file managers hold the media libraries Unmanic processes. Each one is mounted read-write, and changing the selection restarts Unmanic.',
+      'Choose which file managers hold the media libraries Unmanic processes. Each one is mounted read-write, and changing the selection restarts Unmanic. Shared volumes are not chosen here: give Unmanic access to one in StartOS and it is mounted at /mnt/volumes/<volume name>.',
     ),
     warning: null,
     allowedStatuses: 'any',
@@ -40,6 +45,11 @@ export const mediaStorage = sdk.Action.withInput(
       (await storeJson.read((s) => s.mediaSources).const(effects)) ?? [],
   }),
 
-  async ({ effects, input }) =>
-    storeJson.merge(effects, { mediaSources: input.mediaSources }),
+  async ({ effects, input }) => {
+    const volumes = await sdk.getSharedVolumes(effects).once()
+    // StartOS clears the task on any successful submission.
+    if (!hasConfiguredMediaStorage(input.mediaSources, volumes))
+      throw new Error(mediaStorageRequired())
+    return storeJson.merge(effects, { mediaSources: input.mediaSources })
+  },
 )

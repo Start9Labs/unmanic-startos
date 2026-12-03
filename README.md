@@ -9,7 +9,7 @@
 > upstream documentation is accurate and fully applicable — see the
 > Documentation section of `instructions.md` for links.
 
-[Unmanic](https://github.com/Unmanic/unmanic) is a library optimiser: it runs media files through a flow of plugins and replaces each original in place. This package puts a StartOS login in front of it, mounts the media that FileBrowser Quantum and NextExplorer hold, and wires its notify plugins to Sonarr, Radarr and Jellyfin on the same server.
+[Unmanic](https://github.com/Unmanic/unmanic) is a library optimiser: it runs media files through a flow of plugins and replaces each original in place. This package puts a StartOS login in front of it, mounts the media on StartOS shared volumes and in FileBrowser Quantum and NextExplorer, and wires its notify plugins to Sonarr, Radarr and Jellyfin on the same server.
 
 ---
 
@@ -48,13 +48,19 @@ Both variants set `hardwareAcceleration`, which passes the server's `/dev/dri` r
 
 ## Volume and Data Layout
 
-Three volumes belong to the package. Media is not one of them: it is mounted read-write from the file manager that owns it.
+Three volumes belong to the package. Media is not one of them: it is on shared volumes granted to Unmanic, or mounted read-write from the file manager that owns it.
 
 | Volume    | Mount point    | Contents                                                                                                       |
 | --------- | -------------- | -------------------------------------------------------------------------------------------------------------- |
 | `main`    | `/config`      | `.unmanic/config` (settings and the SQLite database), `.unmanic/plugins`, `.unmanic/userdata`, `.unmanic/logs` |
 | `cache`   | `/tmp/unmanic` | Unmanic's encode cache — each file in progress is written here before it replaces the original                 |
 | `startos` | — (host side)  | `store.json`                                                                                                   |
+
+Shared volumes:
+
+| Mount point           | Source                                 | Access                              |
+| --------------------- | -------------------------------------- | ----------------------------------- |
+| `/mnt/volumes/<name>` | Every shared volume granted to Unmanic | read-write or read-only, as granted |
 
 Dependency mounts:
 
@@ -68,6 +74,10 @@ Dependency mounts:
 
 The media mount points match Sonarr, Radarr, qBittorrent and Jellyfin, so a path Unmanic reports is the same path those services know the file by. A file manager is mounted only while it is selected and installed; a `public` volume only while that service is connected and installed.
 
+**Shared volumes follow the same contract by name.** Sonarr, Radarr, qBittorrent and Jellyfin mount each of their own grants at `/mnt/volumes/<volume name>` too. Grants do not pass through a dependency, so each service needs its own access to a volume. Granting, revoking, renaming or changing a volume's access restarts Unmanic. A read/write grant lets Unmanic replace, rename and delete any file on the volume that its plugin flow touches, with uid 1000; a read-only grant lets it scan but not replace, so every task on it fails. A volume that is offline at start (an unplugged drive, an unreachable share) leaves an empty read-only folder in its place and fails the Shared Volumes check; Unmanic runs, and a library on it finds nothing until it is back.
+
+**A rename is followed.** Unmanic records each library's path and each pending task's absolute path, and its notify plugins send that path to Sonarr and Radarr, so the package rewrites them rather than keeping the old name mounted. `store.json` remembers the name each volume id was last reconciled under. When it differs, the `follow-renames` oneshot first saves a plan holding each affected library's and pending task's volume id and relative path, then, through Unmanic's API, sets each library's path under the new name and replaces each pending task with one at the new path in the same library. A retry works from the saved plan, so chained or swapped renames still land each library on its own volume; a library the user re-pointed by hand meanwhile is left alone. A rename waiting on an offline volume is deferred, with Unmanic running, until a start finds every affected volume mounted. When a moved library has the file monitor on, Unmanic restarts once more, since the monitor watches only the paths it started with. A pending task whose file is gone is dropped. Completed-task history, plugin settings that name a path (such as webhook rules), and a rename while Unmanic has no access are not rewritten. File metadata is keyed by content fingerprint and survives a rename.
+
 ## File Models
 
 The package owns one file, `store.json`. Unmanic's own settings, library definitions and plugin settings are written through Unmanic's API, never as files.
@@ -79,6 +89,8 @@ StartOS-side state on the `startos` volume:
 - `adminPassword` — the Web UI password; written only by **Set Admin Password**.
 - `mediaSources` — the selected file managers; written only by **Media Storage**.
 - `sonarr`, `radarr`, `jellyfin` — each `off`, `on` or `removing`; flipped by the connect actions. `removing` holds a disconnect until the plugin is gone from Unmanic, then returns to `off`.
+- `sharedVolumeNames` — the name each granted volume id was last reconciled under; written only by `follow-renames`.
+- `sharedVolumeRename` — a rename plan in progress, or `null`; written only by `follow-renames`.
 
 ### Notify plugin settings
 
@@ -120,7 +132,7 @@ Unmanic itself connects out to `api.unmanic.app` to register the installation at
 
 ## Installation and First-Run Flow
 
-Install raises two critical tasks, **Set Admin Password** and **Media Storage**, and Unmanic does not start until both have run. The first start then behaves as upstream's: one default library at `/library`, which is unmounted and empty, no worker groups and no plugins.
+Install raises two critical tasks, **Set Admin Password** and **Media Storage**, and Unmanic does not start until both are done; granting Unmanic a shared volume clears the Media Storage task without running it. The first start then behaves as upstream's: one default library at `/library`, which is unmounted and empty, no worker groups and no plugins.
 
 Two consequences generate support questions:
 
@@ -146,6 +158,7 @@ Five user-facing actions. None is hidden.
 - **Cost:** a restart, which abandons any file being processed.
 - **Repeat safety:** idempotent; the form is pre-filled.
 - **Next:** point a library at a folder under the new mount in **Settings → Library**. A library left pointing at a deselected mount finds nothing.
+- **Shared volumes** are not chosen here. The selection may be left empty once Unmanic has access to a shared volume; an empty submission without one is refused.
 
 ### Connect / Disconnect Sonarr, Radarr, Jellyfin
 
@@ -159,21 +172,24 @@ Five user-facing actions. None is hidden.
 
 Two critical tasks, both raised at install and both blocking startup.
 
-| Task               | Severity   | Raised when                 | Cleared when                        |
-| ------------------ | ---------- | --------------------------- | ----------------------------------- |
-| Set Admin Password | `critical` | `adminPassword` is unset    | **Set Admin Password** runs         |
-| Media Storage      | `critical` | No file manager is selected | **Media Storage** saves a selection |
+| Task               | Severity   | Raised when                                                 | Cleared when                                                       |
+| ------------------ | ---------- | ----------------------------------------------------------- | ------------------------------------------------------------------ |
+| Set Admin Password | `critical` | `adminPassword` is unset                                    | **Set Admin Password** runs                                        |
+| Media Storage      | `critical` | No file manager is selected and no shared volume is granted | **Media Storage** saves a selection, or a shared volume is granted |
 
-Neither returns once cleared, since neither action can unset its value.
+Set Admin Password never returns once cleared. Media Storage returns when the last shared volume is revoked with no file manager selected.
 
 ## Health Checks
 
 The web check is always present; the integrations check exists only while a service is connected or being disconnected. An unavailable service or failed plugin operation does not prevent the other integrations from being reconciled; failures are reported together.
 
-| Check                         | Probes                                                               | Grace period |
-| ----------------------------- | -------------------------------------------------------------------- | ------------ |
-| `primary` "Web Interface"     | `GET /unmanic/api/v2/version/read` on `127.0.0.1:8888`               | SDK default  |
-| `integrations` "Integrations" | Installs and configures connected plugins, removes disconnected ones | —            |
+| Check                             | Probes                                                                                 | Grace period |
+| --------------------------------- | -------------------------------------------------------------------------------------- | ------------ |
+| `primary` "Web Interface"         | `GET /unmanic/api/v2/version/read` on `127.0.0.1:8888`                                 | SDK default  |
+| `integrations` "Integrations"     | Installs and configures connected plugins, removes disconnected ones                   | —            |
+| `shared-volumes` "Shared Volumes" | Whether each granted shared volume mounted at start; present only while one is granted | —            |
+
+`shared-volumes` succeeds naming the volumes available under `/mnt/volumes`, or fails naming any that is offline. The `follow-renames` oneshot has no check of its own; its errors are in the service log.
 
 `integrations` messages and what they mean:
 
@@ -187,18 +203,19 @@ The web check is always present; the integrations check exists only while a serv
 `startos` and `main` are copied wholesale; `.unmanic/logs` is excluded, and `cache` is not backed up.
 
 - **Included:** the admin password, media selection and connection states; Unmanic's database, settings, libraries, worker groups, task history, installed plugins and their settings.
-- **Not included:** the encode cache, which holds only in-progress files, and the media, which belongs to the file manager and its own backup.
+- **Not included:** the encode cache, which holds only in-progress files, and the media. A shared volume is its own item in a StartOS backup, never part of this service's; a restored one is a new volume that has to be granted again. File-manager media belongs to that file manager's backup.
 - **Restore:** complete. The restored instance keeps its password, libraries and plugins; the selected file managers and connected services must be installed for their mounts to appear.
 
 ## Limitations and Differences
 
 1. **A login is required.** StartOS enforces HTTP Basic auth on every address; upstream has none.
-2. **Media is reachable only through FileBrowser Quantum or NextExplorer**, at `/mnt/filebrowser` and `/mnt/nextexplorer`. Unmanic's default `/library` is empty.
+2. **Media is reachable only on shared volumes, at `/mnt/volumes/<name>`, or through FileBrowser Quantum or NextExplorer**, at `/mnt/filebrowser` and `/mnt/nextexplorer`. Unmanic's default `/library` is empty.
 3. **Connecting a service needs internet access**, since its notify plugin downloads from the Unmanic repository.
 4. **The package never edits libraries.** Notify plugins must be added to each library's flow by hand.
 5. **Free Unmanic is limited to two libraries**, as upstream; a supporter account raises it.
 6. **Hardware encoding needs a GPU the server exposes.** The `generic` variant covers VAAPI/QSV through `/dev/dri`; NVENC needs the `nvidia` variant, which StartOS offers only on a server with an NVIDIA GPU.
 7. **No riscv64 build.**
+8. **Shared volumes need StartOS 0.4.3 or later**, which this package requires.
 
 ---
 
@@ -219,6 +236,7 @@ volumes:
   main: /config
   cache: /tmp/unmanic
   startos: host side (store.json)
+shared_volumes: /mnt/volumes/<name> # every grant, access as granted
 file_models:
   - store.json
 startos_managed_env_vars:
@@ -242,7 +260,11 @@ actions:
 tasks:
   - { action: set-admin-password, severity: critical }
   - { action: media-storage, severity: critical }
+oneshots:
+  - gpu-access
+  - follow-renames
 health_checks:
   - primary
   - integrations
+  - shared-volumes
 ```

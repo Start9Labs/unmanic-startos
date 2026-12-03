@@ -12,3 +12,5 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
 - **Keep `hardwareAcceleration` identical across variants.** The registry rejects a second variant whose metadata differs; only `hardwareRequirements` and `nvidiaContainer` may vary.
 - **Write Unmanic's own state through its API, never its files.** Libraries and worker groups live in its SQLite database, and plugin settings are rewritten by the running app.
 - **Adding an integration means editing five places in step:** `integrations` in `startos/utils.ts`, `mountPublic` in `startos/main.ts`, a `sdk.Dependency.optional` entry in `startos/dependencies.ts`, an export in `startos/actions/connect.ts`, and a field in `startos/fileModels/store.json.ts`.
+- **Never change `sharedVolumePath`:** Sonarr, Radarr, qBittorrent and Jellyfin mount each shared volume at the same path, and the notify plugins send Unmanic's path to them.
+- **Keep `sharedVolumeNames` keyed by volume id and replaced whole, never merged:** a name left behind by a revoked volume would be mistaken for a rename of whichever volume takes that name next.

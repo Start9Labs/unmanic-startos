@@ -10,11 +10,14 @@ import { sdk } from './sdk'
 import {
   connectPlugin,
   filebrowserMountpoint,
+  followRenamedVolumes,
   IntegrationId,
   integrationIds,
   integrations,
   nextexplorerMountpoint,
   removePlugin,
+  SharedVolume,
+  sharedVolumePath,
   uiPort,
 } from './utils'
 
@@ -137,6 +140,19 @@ export const main = sdk.setupMain(async ({ effects }) => {
     'unmanic-sub',
   )
 
+  // Granting, revoking, renaming or changing a volume re-runs main.
+  const sharedVolumes: SharedVolume[] = []
+  for (const { id, name, readonly } of await sdk
+    .getSharedVolumes(effects)
+    .const()) {
+    const outcome = await subcontainer.tryMountSharedVolume({
+      id,
+      mountpoint: sharedVolumePath(name),
+      readonly,
+    })
+    sharedVolumes.push({ id, name, mounted: outcome.kind === 'mounted' })
+  }
+
   const apiKeys: Partial<Record<IntegrationId, string | null>> = {}
   for (const id of connected) {
     apiKeys[id] = addresses[id]
@@ -232,6 +248,18 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
         requires: ['gpu-access'],
       })
+      .addOneshot('follow-renames', {
+        subcontainer: null,
+        exec: {
+          fn: async () => {
+            // Unmanic's file monitor watches only the paths it started with.
+            if (await followRenamedVolumes(effects, sharedVolumes))
+              await effects.restart()
+            return null
+          },
+        },
+        requires: ['primary'],
+      })
       .addHealthCheck('integrations', () =>
         connected.length || removing.length
           ? {
@@ -263,6 +291,42 @@ export const main = sdk.setupMain(async ({ effects }) => {
                 },
               },
               requires: ['primary'],
+            }
+          : null,
+      )
+      .addHealthCheck('shared-volumes', () =>
+        sharedVolumes.length
+          ? {
+              ready: {
+                display: i18n('Shared Volumes'),
+                // Decided when the volumes were mounted, so check once.
+                gracePeriod: 0,
+                trigger: async function* () {
+                  yield
+                },
+                fn: () => {
+                  const names = (mounted: boolean) =>
+                    sharedVolumes
+                      .filter((v) => v.mounted === mounted)
+                      .map((v) => v.name)
+                      .join(', ')
+                  return names(false)
+                    ? {
+                        result: 'failure' as const,
+                        message: i18n('Not available: ${names}', {
+                          names: names(false),
+                        }),
+                      }
+                    : {
+                        result: 'success' as const,
+                        message: i18n(
+                          'Available under /mnt/volumes: ${names}',
+                          { names: names(true) },
+                        ),
+                      }
+                },
+              },
+              requires: [],
             }
           : null,
       )

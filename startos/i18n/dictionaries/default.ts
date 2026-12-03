@@ -11,6 +11,9 @@ const dict = {
   '${service} is not installed': 6,
   '${service} has not shared its API key yet': 7,
   'Could not update the ${plugin} plugin: ${error}': 8,
+  'Shared Volumes': 31,
+  'Not available: ${names}': 32,
+  'Available under /mnt/volumes: ${names}': 33,
 
   // interfaces.ts
   'Web UI': 9,
@@ -31,7 +34,7 @@ const dict = {
   '- FileBrowser Quantum: mounted at /mnt/filebrowser\n- NextExplorer: mounted at /mnt/nextexplorer, one folder per location, such as /mnt/nextexplorer/Files': 20,
   'FileBrowser Quantum': 21,
   NextExplorer: 22,
-  'Choose which file managers hold the media libraries Unmanic processes. Each one is mounted read-write, and changing the selection restarts Unmanic.': 23,
+  'Choose which file managers hold the media libraries Unmanic processes. Each one is mounted read-write, and changing the selection restarts Unmanic. Shared volumes are not chosen here: give Unmanic access to one in StartOS and it is mounted at /mnt/volumes/<volume name>.': 23,
 
   // actions/connect.ts
   'Connect ${service}': 24,
@@ -42,7 +45,7 @@ const dict = {
 
   // init/tasks.ts
   'Set the admin password before signing in': 28,
-  'Choose where your media libraries are stored': 29,
+  'Choose where your media libraries are stored, or give Unmanic access to a shared volume': 29,
 } as const
 
 /**
