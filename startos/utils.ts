@@ -139,12 +139,9 @@ async function pendingTasks() {
 }
 
 /**
- * Moves the library paths and pending tasks Unmanic recorded under a renamed
- * volume's former mount path to its current one. Resolves whether Unmanic
- * must restart for its file monitor to watch a moved library.
- *
- * The plan is saved before Unmanic is written to, so a retry keeps each
- * library and task on its original volume even when names are reused.
+ * Reconciles Unmanic's library paths and pending tasks with current mount paths.
+ * Returns whether a moved library's file monitor needs a restart.
+ * A replacement task must belong to the original volume ID and library.
  */
 export async function followRenamedVolumes(
   effects: T.Effects,
@@ -239,6 +236,19 @@ export async function followRenamedVolumes(
       return false
     }
 
+    const tasksByPath = new Map(tasks.map((task) => [task.abspath, task]))
+    const replacements = pending.tasks.map((entry) => {
+      const target = targetPath(entry.volumeId, entry.suffix)
+      const existing = tasksByPath.get(target)
+      if (
+        existing &&
+        (existing.library_id !== entry.libraryId ||
+          !entry.taskIds.includes(existing.id))
+      )
+        throw new Error(`Another pending task already owns ${target}`)
+      return { entry, target, existing }
+    })
+
     for (const { library, current, entry } of libraryMoves) {
       const target = targetPath(entry.volumeId, entry.suffix)
       if (target === current) continue
@@ -250,27 +260,15 @@ export async function followRenamedVolumes(
       if (library.enable_inotify) restart = true
     }
 
-    const taskIds = new Map(tasks.map((t) => [t.abspath, t.id]))
     const pendingIds = new Set(tasks.map((t) => t.id))
-    for (const entry of pending.tasks) {
-      const target = targetPath(entry.volumeId, entry.suffix)
-      let keep = taskIds.get(target) ?? null
-      if (keep === null) {
-        try {
-          keep = (
-            await api<{ id: number }>('/pending/create', {
-              path: target,
-              library_id: entry.libraryId,
-            })
-          ).id
-        } catch (e) {
-          // The old path can never be processed either.
-          console.warn(
-            `Dropping pending task for ${target}: ${e instanceof Error ? e.message : String(e)}`,
-          )
-        }
-      }
-      if (keep !== null && !entry.taskIds.includes(keep)) {
+    for (const { entry, target, existing } of replacements) {
+      const { id: keep } =
+        existing ??
+        (await api<{ id: number }>('/pending/create', {
+          path: target,
+          library_id: entry.libraryId,
+        }))
+      if (!entry.taskIds.includes(keep)) {
         entry.taskIds.push(keep)
         await savePending()
       }

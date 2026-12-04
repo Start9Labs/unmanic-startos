@@ -299,7 +299,6 @@ export const main = sdk.setupMain(async ({ effects }) => {
           ? {
               ready: {
                 display: i18n('Shared Volumes'),
-                // Decided when the volumes were mounted, so check once.
                 gracePeriod: 0,
                 trigger: async function* () {
                   yield
@@ -310,20 +309,21 @@ export const main = sdk.setupMain(async ({ effects }) => {
                       .filter((v) => v.mounted === mounted)
                       .map((v) => v.name)
                       .join(', ')
-                  return names(false)
-                    ? {
-                        result: 'failure' as const,
-                        message: i18n('Not available: ${names}', {
-                          names: names(false),
-                        }),
-                      }
-                    : {
-                        result: 'success' as const,
-                        message: i18n(
-                          'Available under /mnt/volumes: ${names}',
-                          { names: names(true) },
-                        ),
-                      }
+                  const offline = names(false)
+                  const mounted = names(true)
+                  const messages: string[] = []
+                  if (offline)
+                    messages.push(
+                      i18n('Not available: ${names}', { names: offline }),
+                    )
+                  if (mounted)
+                    messages.push(
+                      i18n('Available under /mnt/volumes: ${names}', {
+                        names: mounted,
+                      }),
+                    )
+                  const result = offline ? 'failure' : 'success'
+                  return { result, message: messages.join('\n') }
                 },
               },
               requires: [],

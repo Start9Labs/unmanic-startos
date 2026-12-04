@@ -38,7 +38,7 @@ The dashboard shows the pending list, active workers and completed tasks. Settin
 Each shared volume you give Unmanic access to appears at `/mnt/volumes/<volume name>`. Giving, removing or changing access restarts Unmanic.
 
 - **Read/write** lets Unmanic replace, rename and delete the files on that volume that your plugin flow processes. This is what Unmanic needs to do its job.
-- **Read-only** lets Unmanic scan the volume, but every file it tries to process fails.
+- **Read-only** lets Unmanic scan the volume, but it cannot replace, rename or delete files there.
 
 If you rename a volume, Unmanic moves your libraries and pending files to the new name, so you don't need to change anything. A plugin setting that contains a path, such as a webhook rule, keeps the old name; update it yourself. If a volume is offline when Unmanic starts, the **Shared Volumes** status names it and its libraries find nothing until it is back.
 
