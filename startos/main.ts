@@ -10,7 +10,7 @@ import { sdk } from './sdk'
 import {
   connectPlugin,
   filebrowserMountpoint,
-  followRenamedVolumes,
+  followRenamesCommand,
   IntegrationId,
   integrationIds,
   integrations,
@@ -228,6 +228,11 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
         requires: [],
       })
+      .addOneshot('follow-renames', {
+        subcontainer,
+        exec: { command: followRenamesCommand(sharedVolumes) },
+        requires: [],
+      })
       .addDaemon('primary', {
         subcontainer,
         exec: {
@@ -246,19 +251,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
               },
             ),
         },
-        requires: ['gpu-access'],
-      })
-      .addOneshot('follow-renames', {
-        subcontainer: null,
-        exec: {
-          fn: async () => {
-            // Unmanic's file monitor watches only the paths it started with.
-            if (await followRenamedVolumes(effects, sharedVolumes))
-              await effects.restart()
-            return null
-          },
-        },
-        requires: ['primary'],
+        requires: ['gpu-access', 'follow-renames'],
       })
       .addHealthCheck('integrations', () =>
         connected.length || removing.length

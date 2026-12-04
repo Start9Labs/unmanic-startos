@@ -11,7 +11,7 @@ import {
   uiPort as sonarrPort,
 } from 'sonarr-startos/startos/utils'
 import { T } from '@start9labs/start-sdk'
-import { storeJson, StoreType } from './fileModels/store.json'
+import { StoreType } from './fileModels/store.json'
 
 export const uiPort = 8888
 export const uiHostId = 'main'
@@ -31,6 +31,8 @@ export function hasConfiguredMediaStorage(
 }
 
 export type SharedVolume = { id: string; name: string; mounted: boolean }
+
+const unmanicConfig = '/config/.unmanic/config'
 
 export const integrationIds = ['sonarr', 'radarr', 'jellyfin'] as const
 export type IntegrationId = (typeof integrationIds)[number]
@@ -127,172 +129,104 @@ export async function removePlugin(pluginId: string) {
   if (plugin) await api('/plugins/remove', { id_list: [plugin.id] }, 'DELETE')
 }
 
-type LibraryConfig = { id: number; path: string; enable_inotify: boolean }
-type PendingTask = { id: number; abspath: string; library_id: number }
-
-async function pendingTasks() {
-  const { results } = await api<{ results: PendingTask[] }>('/pending/tasks', {
-    start: 0,
-    length: 1_000_000,
-  })
-  return results
-}
-
 /**
- * Reconciles Unmanic's library paths and pending tasks with current mount paths.
- * Returns whether a moved library's file monitor needs a restart.
- * A replacement task must belong to the original volume ID and library.
+ * Rewrites every path Unmanic recorded under a volume's former mount path to
+ * its current one, keyed by volume id. A revoked volume's paths move to
+ * `/mnt/volumes-detached/<id>` until that id is granted again, so another
+ * volume taking its name inherits none of them. Unmanic must be stopped: its
+ * workers and file monitor act on recorded paths before its API is reachable.
+ *
+ * The path each id was last reconciled under lives in Unmanic's own database,
+ * so the rewrite and the record commit in one transaction and a retry never
+ * applies a rename twice.
  */
-export async function followRenamedVolumes(
-  effects: T.Effects,
+export const followRenamesCommand = (
   volumes: SharedVolume[],
-): Promise<boolean> {
-  const state = await storeJson
-    .read((s) => ({
-      names: s.sharedVolumeNames,
-      pending: s.sharedVolumeRename,
-    }))
-    .once()
-  const granted = new Map(volumes.map((v) => [v.id, v]))
-  const names = Object.fromEntries(volumes.map(({ id, name }) => [id, name]))
-  const known = Object.fromEntries(
-    volumes.map(({ id, name }) => [id, state?.names[id] ?? name]),
-  )
-  const previous = state?.pending ?? { volumeIds: [], libraries: [], tasks: [] }
-  const volumeIds = previous.volumeIds.filter((id) => granted.has(id))
-  const renamed = volumes.flatMap(({ id, name }) =>
-    known[id] === name || volumeIds.includes(id)
-      ? []
-      : [{ id, from: sharedVolumePath(known[id]) }],
-  )
-  let restart = false
+): [string, ...string[]] => [
+  'python3',
+  '-c',
+  followRenamesScript,
+  unmanicConfig,
+  JSON.stringify(
+    Object.fromEntries(
+      volumes.map(({ id, name }) => [id, sharedVolumePath(name)]),
+    ),
+  ),
+]
 
-  if (volumeIds.length || renamed.length) {
-    const trim = (path: string) => path.replace(/\/+$/, '')
-    const locate = (path: string) => {
-      for (const { id, from } of renamed)
-        if (path === from || path.startsWith(`${from}/`))
-          return { volumeId: id, suffix: path.slice(from.length) }
-      return null
-    }
-    const targetPath = (volumeId: string, suffix: string) =>
-      sharedVolumePath(granted.get(volumeId)!.name) + suffix
+const followRenamesScript = `
+import json, os, sqlite3, sys
 
-    const { libraries } = await api<{ libraries: LibraryConfig[] }>(
-      '/settings/libraries',
-    )
-    const previousLibraries = new Map(previous.libraries.map((l) => [l.id, l]))
-    const libraryMoves = libraries.flatMap((library) => {
-      const current = trim(library.path)
-      const saved = previousLibraries.get(library.id)
-      // A path outside the plan's history is a change the user made.
-      if (saved && saved.paths.includes(current))
-        return granted.has(saved.volumeId)
-          ? [{ library, current, entry: saved }]
-          : []
-      const location = locate(current)
-      return location
-        ? [
-            {
-              library,
-              current,
-              entry: { ...location, id: library.id, paths: [current] },
-            },
-          ]
-        : []
-    })
+config, granted = sys.argv[1], json.loads(sys.argv[2])
+db_path = os.path.join(config, 'unmanic.db')
+settings_path = os.path.join(config, 'settings.json')
+if not os.path.exists(db_path):
+    sys.exit(0)
 
-    const tasks = await pendingTasks()
-    const plannedTaskIds = new Set(previous.tasks.flatMap((t) => t.taskIds))
-    const pending = {
-      volumeIds: [...volumeIds, ...renamed.map((v) => v.id)],
-      libraries: libraryMoves.map(({ entry }) => entry),
-      tasks: [
-        ...previous.tasks.filter((t) => granted.has(t.volumeId)),
-        ...tasks.flatMap((task) => {
-          if (plannedTaskIds.has(task.id)) return []
-          const location = locate(task.abspath)
-          return location
-            ? [{ ...location, libraryId: task.library_id, taskIds: [task.id] }]
-            : []
-        }),
-      ],
-    }
-    const savePending = () =>
-      storeJson.update(effects, (store) =>
-        store
-          ? { ...store, sharedVolumeNames: known, sharedVolumeRename: pending }
-          : null,
-      )
-    await savePending()
+db = sqlite3.connect(db_path, isolation_level=None)
+db.execute('BEGIN IMMEDIATE')
+db.execute('CREATE TABLE IF NOT EXISTS startos_shared_volumes (id TEXT PRIMARY KEY, path TEXT NOT NULL)')
+db.execute('CREATE TABLE IF NOT EXISTS startos_library_path (path TEXT NOT NULL)')
+recorded = dict(db.execute('SELECT id, path FROM startos_shared_volumes'))
+paths = {i: granted.get(i, f'/mnt/volumes-detached/{i}') for i in recorded}
+paths.update(granted)
+moves = {recorded[i]: paths[i] for i in recorded if recorded[i] != paths[i]}
 
-    const unavailable = volumes.filter(
-      (v) => pending.volumeIds.includes(v.id) && !v.mounted,
-    )
-    if (unavailable.length) {
-      console.warn(
-        `Shared-volume rename waits for: ${unavailable.map((v) => v.name).join(', ')}`,
-      )
-      return false
-    }
+def moved(path):
+    for old, new in moves.items():
+        if path == old or path.startswith(old + '/'):
+            return new + path[len(old):]
+    return None
 
-    const tasksByPath = new Map(tasks.map((task) => [task.abspath, task]))
-    const replacements = pending.tasks.map((entry) => {
-      const target = targetPath(entry.volumeId, entry.suffix)
-      const existing = tasksByPath.get(target)
-      if (
-        existing &&
-        (existing.library_id !== entry.libraryId ||
-          !entry.taskIds.includes(existing.id))
-      )
-        throw new Error(`Another pending task already owns ${target}`)
-      return { entry, target, existing }
-    })
+tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+for table, column, unique in [
+    ('libraries', 'path', False),
+    ('tasks', 'abspath', True),
+    ('completedtasks', 'abspath', False),
+    ('file_metadata_paths', 'path', False),
+]:
+    if not moves or table not in tables:
+        continue
+    rows = list(db.execute(f'SELECT rowid, {column} FROM {table}'))
+    updates = [(rowid, moved(path)) for rowid, path in rows if path]
+    updates = [(rowid, path) for rowid, path in updates if path is not None]
+    if unique:
+        targets, moving = {p for _, p in updates}, {r for r, _ in updates}
+        for rowid, path in rows:
+            if path in targets and rowid not in moving:
+                db.execute(f'DELETE FROM {table} WHERE rowid = ?', (rowid,))
+        for rowid, _ in updates:
+            db.execute(f'UPDATE {table} SET {column} = ? WHERE rowid = ?', (f'startos-rename-{rowid}', rowid))
+    for rowid, path in updates:
+        db.execute(f'UPDATE {table} SET {column} = ? WHERE rowid = ?', (path, rowid))
 
-    for (const { library, current, entry } of libraryMoves) {
-      const target = targetPath(entry.volumeId, entry.suffix)
-      if (target === current) continue
-      await api('/settings/library/write', {
-        library_config: { id: library.id, path: target },
-      })
-      if (!entry.paths.includes(target)) entry.paths.push(target)
-      await savePending()
-      if (library.enable_inotify) restart = true
-    }
+if moves and os.path.exists(settings_path):
+    with open(settings_path) as f:
+        library_path = moved(json.load(f).get('library_path') or '')
+    if library_path:
+        db.execute('DELETE FROM startos_library_path')
+        db.execute('INSERT INTO startos_library_path VALUES (?)', (library_path,))
 
-    const pendingIds = new Set(tasks.map((t) => t.id))
-    for (const { entry, target, existing } of replacements) {
-      const { id: keep } =
-        existing ??
-        (await api<{ id: number }>('/pending/create', {
-          path: target,
-          library_id: entry.libraryId,
-        }))
-      if (!entry.taskIds.includes(keep)) {
-        entry.taskIds.push(keep)
-        await savePending()
-      }
-      const stale = entry.taskIds.filter(
-        (id) => id !== keep && pendingIds.has(id),
-      )
-      if (stale.length)
-        await api('/pending/tasks', { id_list: stale }, 'DELETE')
-    }
-  }
+db.execute('DELETE FROM startos_shared_volumes')
+db.executemany('INSERT INTO startos_shared_volumes VALUES (?, ?)', paths.items())
+db.execute('COMMIT')
 
-  if (
-    state?.pending ||
-    JSON.stringify(names) !== JSON.stringify(state?.names ?? {})
-  )
-    await storeJson.update(effects, (store) =>
-      store
-        ? { ...store, sharedVolumeNames: names, sharedVolumeRename: null }
-        : null,
-    )
-  for (const { id, name } of volumes)
-    if (known[id] !== name)
-      console.info(
-        `Shared volume renamed: ${sharedVolumePath(known[id])} -> ${sharedVolumePath(name)}`,
-      )
-  return restart
-}
+pending = db.execute('SELECT path FROM startos_library_path').fetchone()
+if pending:
+    with open(settings_path) as f:
+        settings = json.load(f)
+    settings['library_path'] = pending[0]
+    with open(settings_path + '.tmp', 'w') as f:
+        json.dump(settings, f, indent=4)
+    os.replace(settings_path + '.tmp', settings_path)
+    db.execute('DELETE FROM startos_library_path')
+db.close()
+
+owner = os.stat(config)
+for name in ['unmanic.db', 'unmanic.db-wal', 'unmanic.db-shm', 'unmanic.db-journal', 'settings.json']:
+    path = os.path.join(config, name)
+    if os.path.exists(path):
+        os.chown(path, owner.st_uid, owner.st_gid)
+for old, new in moves.items():
+    print(f'Moved recorded paths: {old} -> {new}')
+`
