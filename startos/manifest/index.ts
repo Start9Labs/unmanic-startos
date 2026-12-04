@@ -15,6 +15,7 @@ export const manifest = setupManifest({
   donationUrl: null,
   description: { short, long },
   volumes: ['startos', 'main', 'cache'],
+  sharedVolumes: true,
   images: {
     unmanic: {
       source: { dockerTag: `josh5/unmanic:${unmanicVersion}` },

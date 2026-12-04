@@ -10,5 +10,7 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
 
 - **Build a variant with `make generic-x86`, `make nvidia-arm` and so on**; bare `make x86` packs the generic variant under its unsuffixed name.
 - **Keep `hardwareAcceleration` identical across variants.** The registry rejects a second variant whose metadata differs; only `hardwareRequirements` and `nvidiaContainer` may vary.
-- **Write Unmanic's own state through its API, never its files.** Libraries and worker groups live in its SQLite database, and plugin settings are rewritten by the running app.
+- **Write Unmanic's own state through its API, never its files,** except `follow-renames`' path rewrite, which must run before Unmanic starts. Plugin settings are rewritten by the running app.
 - **Adding an integration means editing five places in step:** `integrations` in `startos/utils.ts`, `mountPublic` in `startos/main.ts`, a `sdk.Dependency.optional` entry in `startos/dependencies.ts`, an export in `startos/actions/connect.ts`, and a field in `startos/fileModels/store.json.ts`.
+- **Never change `sharedVolumePath`:** Sonarr, Radarr, qBittorrent and Jellyfin mount each shared volume at the same path, and the notify plugins send Unmanic's path to them.
+- **Commit the volume record and default-library path journal with the SQLite rewrite.** A pending path overrides `settings.json` until the replacement is durable.
