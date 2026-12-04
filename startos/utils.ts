@@ -19,8 +19,6 @@ export const adminUsername = 'admin'
 // Shared media paths must match Sonarr, Radarr, qBittorrent and Jellyfin.
 export const filebrowserMountpoint = '/mnt/filebrowser'
 export const nextexplorerMountpoint = '/mnt/nextexplorer'
-// Every granted shared volume is mounted here under its name, the path
-// Sonarr, Radarr, qBittorrent and Jellyfin use for it.
 export const sharedVolumePath = (name: string) => `/mnt/volumes/${name}`
 
 export function hasConfiguredMediaStorage(
@@ -130,15 +128,9 @@ export async function removePlugin(pluginId: string) {
 }
 
 /**
- * Rewrites every path Unmanic recorded under a volume's former mount path to
- * its current one, keyed by volume id. A revoked volume's paths move to
- * `/mnt/volumes-detached/<id>` until that id is granted again, so another
- * volume taking its name inherits none of them. Unmanic must be stopped: its
- * workers and file monitor act on recorded paths before its API is reachable.
- *
- * The path each id was last reconciled under lives in Unmanic's own database,
- * so the rewrite and the record commit in one transaction and a retry never
- * applies a rename twice.
+ * Records granted volume IDs and reconciles Unmanic's database paths and default
+ * library setting. Run before Unmanic starts, including its first launch.
+ * Revoked volumes' paths stay detached until the same ID is granted again.
  */
 export const followRenamesCommand = (
   volumes: SharedVolume[],
@@ -155,15 +147,19 @@ export const followRenamesCommand = (
 ]
 
 const followRenamesScript = `
-import json, os, sqlite3, sys
+import json, os, sqlite3, stat, sys, tempfile
+from contextlib import suppress
 
 config, granted = sys.argv[1], json.loads(sys.argv[2])
 db_path = os.path.join(config, 'unmanic.db')
 settings_path = os.path.join(config, 'settings.json')
 if not os.path.exists(db_path):
-    sys.exit(0)
+    if not granted:
+        sys.exit(0)
+    os.makedirs(config, exist_ok=True)
 
 db = sqlite3.connect(db_path, isolation_level=None)
+db.execute('PRAGMA synchronous = EXTRA')
 db.execute('BEGIN IMMEDIATE')
 db.execute('CREATE TABLE IF NOT EXISTS startos_shared_volumes (id TEXT PRIMARY KEY, path TEXT NOT NULL)')
 db.execute('CREATE TABLE IF NOT EXISTS startos_library_path (path TEXT NOT NULL)')
@@ -200,30 +196,49 @@ for table, column, unique in [
     for rowid, path in updates:
         db.execute(f'UPDATE {table} SET {column} = ? WHERE rowid = ?', (path, rowid))
 
-if moves and os.path.exists(settings_path):
-    with open(settings_path) as f:
-        library_path = moved(json.load(f).get('library_path') or '')
-    if library_path:
+# The journal owns the library path until settings.json is durable.
+pending = db.execute('SELECT path FROM startos_library_path').fetchone()
+pending_path = pending[0] if pending else None
+if pending_path is not None or (moves and os.path.exists(settings_path)):
+    with open(settings_path, encoding='utf-8') as f:
+        settings = json.load(f)
+        settings_stat = os.fstat(f.fileno())
+    current = pending_path if pending_path is not None else settings.get('library_path') or ''
+    target = moved(current)
+    if target is not None:
+        pending_path = target
         db.execute('DELETE FROM startos_library_path')
-        db.execute('INSERT INTO startos_library_path VALUES (?)', (library_path,))
+        db.execute('INSERT INTO startos_library_path VALUES (?)', (pending_path,))
 
-db.execute('DELETE FROM startos_shared_volumes')
-db.executemany('INSERT INTO startos_shared_volumes VALUES (?, ?)', paths.items())
+if paths != recorded:
+    db.execute('DELETE FROM startos_shared_volumes')
+    db.executemany('INSERT INTO startos_shared_volumes VALUES (?, ?)', paths.items())
 db.execute('COMMIT')
 
-pending = db.execute('SELECT path FROM startos_library_path').fetchone()
-if pending:
-    with open(settings_path) as f:
-        settings = json.load(f)
-    settings['library_path'] = pending[0]
-    with open(settings_path + '.tmp', 'w') as f:
-        json.dump(settings, f, indent=4)
-    os.replace(settings_path + '.tmp', settings_path)
+if pending_path is not None:
+    settings['library_path'] = pending_path
+    fd, temp_path = tempfile.mkstemp(prefix='.settings-', dir=config)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(settings, f, indent=4)
+            os.fchown(f.fileno(), settings_stat.st_uid, settings_stat.st_gid)
+            os.fchmod(f.fileno(), stat.S_IMODE(settings_stat.st_mode))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, settings_path)
+        dir_fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp_path)
     db.execute('DELETE FROM startos_library_path')
 db.close()
 
 owner = os.stat(config)
-for name in ['unmanic.db', 'unmanic.db-wal', 'unmanic.db-shm', 'unmanic.db-journal', 'settings.json']:
+for name in ['unmanic.db', 'unmanic.db-wal', 'unmanic.db-shm', 'unmanic.db-journal']:
     path = os.path.join(config, name)
     if os.path.exists(path):
         os.chown(path, owner.st_uid, owner.st_gid)
