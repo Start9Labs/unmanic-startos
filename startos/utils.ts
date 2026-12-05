@@ -186,6 +186,8 @@ for table, column, unique in [
 ]:
     if not moves or table not in tables:
         continue
+    if column not in {row[1] for row in db.execute(f'PRAGMA table_info({table})')}:
+        continue
     rows = db.execute(f'SELECT rowid, {column} FROM {table}')
     updates = [(rowid, moved(path)) for rowid, path in rows]
     updates = [(rowid, path) for rowid, path in updates if path is not None]
