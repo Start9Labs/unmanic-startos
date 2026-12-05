@@ -128,8 +128,8 @@ export async function removePlugin(pluginId: string) {
 }
 
 /**
- * Records granted volume IDs and reconciles Unmanic's database paths and default
- * library setting. Run before Unmanic starts, including its first launch.
+ * Records grants and reconciles paths in Unmanic's database and settings.
+ * Run before Unmanic starts, including its first launch.
  * Revoked volumes' paths stay detached until the same ID is granted again.
  */
 export const followRenamesCommand = (
@@ -162,13 +162,15 @@ db = sqlite3.connect(db_path, isolation_level=None)
 db.execute('PRAGMA synchronous = EXTRA')
 db.execute('BEGIN IMMEDIATE')
 db.execute('CREATE TABLE IF NOT EXISTS startos_shared_volumes (id TEXT PRIMARY KEY, path TEXT NOT NULL)')
-db.execute('CREATE TABLE IF NOT EXISTS startos_library_path (path TEXT NOT NULL)')
+db.execute('CREATE TABLE IF NOT EXISTS startos_settings_paths (setting TEXT PRIMARY KEY, path TEXT NOT NULL)')
 recorded = dict(db.execute('SELECT id, path FROM startos_shared_volumes'))
 paths = {i: granted.get(i, f'/mnt/volumes-detached/{i}') for i in recorded}
 paths.update(granted)
 moves = {recorded[i]: paths[i] for i in recorded if recorded[i] != paths[i]}
 
 def moved(path):
+    if not isinstance(path, str):
+        return None
     for old, new in moves.items():
         if path == old or path.startswith(old + '/'):
             return new + path[len(old):]
@@ -178,45 +180,40 @@ tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE typ
 for table, column, unique in [
     ('libraries', 'path', False),
     ('tasks', 'abspath', True),
+    ('tasks', 'cache_path', True),
     ('completedtasks', 'abspath', False),
     ('file_metadata_paths', 'path', False),
 ]:
     if not moves or table not in tables:
         continue
-    rows = list(db.execute(f'SELECT rowid, {column} FROM {table}'))
-    updates = [(rowid, moved(path)) for rowid, path in rows if path]
+    rows = db.execute(f'SELECT rowid, {column} FROM {table}')
+    updates = [(rowid, moved(path)) for rowid, path in rows]
     updates = [(rowid, path) for rowid, path in updates if path is not None]
     if unique:
-        targets, moving = {p for _, p in updates}, {r for r, _ in updates}
-        for rowid, path in rows:
-            if path in targets and rowid not in moving:
-                db.execute(f'DELETE FROM {table} WHERE rowid = ?', (rowid,))
         for rowid, _ in updates:
             db.execute(f'UPDATE {table} SET {column} = ? WHERE rowid = ?', (f'startos-rename-{rowid}', rowid))
     for rowid, path in updates:
         db.execute(f'UPDATE {table} SET {column} = ? WHERE rowid = ?', (path, rowid))
 
-# The journal owns the library path until settings.json is durable.
-pending = db.execute('SELECT path FROM startos_library_path').fetchone()
-pending_path = pending[0] if pending else None
-if pending_path is not None or (moves and os.path.exists(settings_path)):
+# Journaled paths override settings.json until the replacement is durable.
+pending_paths = dict(db.execute('SELECT setting, path FROM startos_settings_paths'))
+if pending_paths or (moves and os.path.exists(settings_path)):
     with open(settings_path, encoding='utf-8') as f:
         settings = json.load(f)
         settings_stat = os.fstat(f.fileno())
-    current = pending_path if pending_path is not None else settings.get('library_path') or ''
-    target = moved(current)
-    if target is not None:
-        pending_path = target
-        db.execute('DELETE FROM startos_library_path')
-        db.execute('INSERT INTO startos_library_path VALUES (?)', (pending_path,))
+    for key in ('library_path', 'cache_path'):
+        target = moved(pending_paths.get(key, settings.get(key)))
+        if target is not None:
+            pending_paths[key] = target
+            db.execute('INSERT OR REPLACE INTO startos_settings_paths VALUES (?, ?)', (key, target))
 
 if paths != recorded:
     db.execute('DELETE FROM startos_shared_volumes')
     db.executemany('INSERT INTO startos_shared_volumes VALUES (?, ?)', paths.items())
 db.execute('COMMIT')
 
-if pending_path is not None:
-    settings['library_path'] = pending_path
+if pending_paths:
+    settings.update(pending_paths)
     fd, temp_path = tempfile.mkstemp(prefix='.settings-', dir=config)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -234,7 +231,7 @@ if pending_path is not None:
     finally:
         with suppress(FileNotFoundError):
             os.unlink(temp_path)
-    db.execute('DELETE FROM startos_library_path')
+    db.execute('DELETE FROM startos_settings_paths')
 db.close()
 
 owner = os.stat(config)

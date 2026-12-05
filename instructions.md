@@ -40,7 +40,7 @@ Each shared volume you give Unmanic access to appears at `/mnt/volumes/<volume n
 - **Read/write** lets Unmanic replace, rename and delete the files on that volume that your plugin flow processes. This is what Unmanic needs to do its job.
 - **Read-only** lets Unmanic scan the volume, but it cannot replace, rename or delete files there.
 
-If you rename a volume, Unmanic moves your libraries and pending files to the new name before it starts, so you don't need to change anything. If you remove Unmanic's access to a volume, libraries on it stop finding files, even if you later give a different volume the same name. Giving the same volume access again brings them back. A plugin setting that contains a path, such as a webhook rule, keeps the old name; update it yourself. If a volume is offline when Unmanic starts, the **Shared Volumes** status names it and its libraries find nothing until it is back.
+If you rename a volume, your libraries and pending jobs follow its new name. If you put your worker cache on that volume, it follows the rename too. Jobs that use it need read/write access to that volume. If you remove Unmanic's access to a volume, libraries on it stop finding files, even if you later give a different volume the same name. Giving the same volume access again brings them back. A plugin setting that contains a path, such as a webhook rule, keeps the old name; update it yourself. If a volume is offline when Unmanic starts, the **Shared Volumes** status names it and its libraries find nothing until it is back.
 
 A StartOS backup of Unmanic does not include the files on a shared volume. Back up the volume itself.
 
