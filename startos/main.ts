@@ -67,13 +67,13 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
   let mounts = sdk.Mounts.of()
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: null,
       mountpoint: '/config',
       readonly: false,
     })
     .mountVolume({
-      volumeId: 'cache',
+      volume: sdk.volumes.cache,
       subpath: null,
       mountpoint: '/tmp/unmanic',
       readonly: false,
