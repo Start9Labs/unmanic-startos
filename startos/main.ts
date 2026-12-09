@@ -10,11 +10,14 @@ import { sdk } from './sdk'
 import {
   connectPlugin,
   filebrowserMountpoint,
+  followRenamesCommand,
   IntegrationId,
   integrationIds,
   integrations,
   nextexplorerMountpoint,
   removePlugin,
+  SharedVolume,
+  sharedVolumePath,
   uiPort,
 } from './utils'
 
@@ -64,13 +67,13 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
   let mounts = sdk.Mounts.of()
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: null,
       mountpoint: '/config',
       readonly: false,
     })
     .mountVolume({
-      volumeId: 'cache',
+      volume: sdk.volumes.cache,
       subpath: null,
       mountpoint: '/tmp/unmanic',
       readonly: false,
@@ -136,6 +139,19 @@ export const main = sdk.setupMain(async ({ effects }) => {
     mounts,
     'unmanic-sub',
   )
+
+  // Granting, revoking, renaming or changing a volume re-runs main.
+  const sharedVolumes: SharedVolume[] = []
+  for (const { id, name, readonly } of await sdk
+    .getSharedVolumes(effects)
+    .const()) {
+    const outcome = await subcontainer.tryMountSharedVolume({
+      id,
+      mountpoint: sharedVolumePath(name),
+      readonly,
+    })
+    sharedVolumes.push({ id, name, mounted: outcome.kind === 'mounted' })
+  }
 
   const apiKeys: Partial<Record<IntegrationId, string | null>> = {}
   for (const id of connected) {
@@ -212,6 +228,11 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
         requires: [],
       })
+      .addOneshot('follow-renames', {
+        subcontainer,
+        exec: { command: followRenamesCommand(sharedVolumes) },
+        requires: [],
+      })
       .addDaemon('primary', {
         subcontainer,
         exec: {
@@ -230,7 +251,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
               },
             ),
         },
-        requires: ['gpu-access'],
+        requires: ['gpu-access', 'follow-renames'],
       })
       .addHealthCheck('integrations', () =>
         connected.length || removing.length
@@ -263,6 +284,42 @@ export const main = sdk.setupMain(async ({ effects }) => {
                 },
               },
               requires: ['primary'],
+            }
+          : null,
+      )
+      .addHealthCheck('shared-volumes', () =>
+        sharedVolumes.length
+          ? {
+              ready: {
+                display: i18n('Shared Volumes'),
+                gracePeriod: 0,
+                trigger: async function* () {
+                  yield
+                },
+                fn: () => {
+                  const names = (mounted: boolean) =>
+                    sharedVolumes
+                      .filter((v) => v.mounted === mounted)
+                      .map((v) => v.name)
+                      .join(', ')
+                  const offline = names(false)
+                  const mounted = names(true)
+                  const messages: string[] = []
+                  if (offline)
+                    messages.push(
+                      i18n('Not available: ${names}', { names: offline }),
+                    )
+                  if (mounted)
+                    messages.push(
+                      i18n('Available under /mnt/volumes: ${names}', {
+                        names: mounted,
+                      }),
+                    )
+                  const result = offline ? 'failure' : 'success'
+                  return { result, message: messages.join('\n') }
+                },
+              },
+              requires: [],
             }
           : null,
       )
